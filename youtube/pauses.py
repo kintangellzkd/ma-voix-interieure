@@ -70,14 +70,14 @@ SCRIPTS = [
     ("pierres", ["[warmly] T'as pas besoin de tout régler aujourd'hui.", "[softly] Juste le prochain pas.",
                  "[softly] Respire…", IN(), "[softly] Expire…", OUT(),
                  "[smiling] Un pas à la fois. Bonne journée !"]),
-    ("lotus", ["[softly] Hey… sois doux avec toi.", "[warmly] Tu fais de ton mieux.",
-               "[smiling] Et ton mieux, c'est assez.", "[softly] Respire…", IN(), "[softly] Expire…", OUT(),
+    ("lotus", ["[warmly] Hey. Sois doux avec toi.", "[warmly] Tu fais de ton mieux.",
+               "[smiling] Et c'est assez.", "[softly] Respire…", IN(), "[softly] Expire…", OUT(),
                "[smiling] Bonne journée !"]),
     ("verre", ["[playfully] Petit rappel important…", "[laughs softly] As-tu bu de l'eau aujourd'hui ?",
                PAUSE(1.5), "[cheerfully] Va te chercher un verre. Je t'attends.", "[softly] Respire…", IN(),
                "[softly] Expire…", OUT(), "[smiling] Ton corps te dit merci. Bonne journée !"]),
     ("fenetre", ["[warmly] Lève les yeux de ton écran deux secondes.", "[playfully] Oui, maintenant.",
-                 "[softly] Regarde au loin.", "[softly] Respire…", IN(), "[softly] Expire…", OUT(),
+                 "[softly] Regarde par la fenêtre.", "[softly] Respire…", IN(), "[softly] Expire…", OUT(),
                  "[smiling] Ça fait du bien, hein ? Bonne journée !"]),
     ("etoiles", ["[warmly] T'es pas en retard sur ta vie.", "[softly] Chacun a son rythme.",
                  "[softly] Respire…", IN(2.0), "[warmly] Le tien est parfait.", "[softly] Expire…", OUT(),
@@ -93,17 +93,21 @@ def affiche(texte):
     return re.sub(r"\[[^\]]*\]\s*", "", texte).strip()
 
 
-def voix(texte):
-    """Synthèse ElevenLabs (PCM 24 kHz), mise en cache, silences retirés."""
-    cle = hashlib.sha1(json.dumps([VOIX_ID, MODELE, REGLAGES, texte]).encode()).hexdigest()[:16]
+def _synthese(texte, prise):
+    """Une prise ElevenLabs (PCM 24 kHz) mise en cache, puis ralentie."""
+    # virgules et « … » en milieu de phrase : la voix y marquait de longs arrêts
+    parle = re.sub(r"\s*[,…]+(?=\s*\w)", "", texte)
+    base = [VOIX_ID, MODELE, REGLAGES, parle] + ([prise] if prise else [])
+    cle = hashlib.sha1(json.dumps(base).encode()).hexdigest()[:16]
     cache = os.path.join(SORTIE, "tts", cle + ".wav")
     if not os.path.exists(cache):
-        cle_api = os.environ["ELEVENLABS_API_KEY"]
+        corps = dict(text=parle, model_id=MODELE, language_code="fr", voice_settings=REGLAGES)
+        if prise:
+            corps["seed"] = 1000 + prise
         req = urllib.request.Request(
             f"https://api.elevenlabs.io/v1/text-to-speech/{VOIX_ID}?output_format=pcm_24000",
-            data=json.dumps(dict(text=texte, model_id=MODELE, language_code="fr",
-                                 voice_settings=REGLAGES)).encode(),
-            headers={"xi-api-key": cle_api, "Content-Type": "application/json"})
+            data=json.dumps(corps).encode(),
+            headers={"xi-api-key": os.environ["ELEVENLABS_API_KEY"], "Content-Type": "application/json"})
         pcm = urllib.request.urlopen(req, timeout=120).read()
         a = np.frombuffer(pcm, np.int16).astype(np.float32) / 32768
         os.makedirs(os.path.dirname(cache), exist_ok=True)
@@ -111,10 +115,62 @@ def voix(texte):
     lent = cache.replace(".wav", f"-t{TEMPO}.wav")
     if not os.path.exists(lent):
         subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", cache, "-af", f"atempo={TEMPO}", lent], check=True)
-    a, _ = sf.read(lent, dtype="float32")
+    return lent
+
+
+def _fluidite(wav, texte):
+    """Note une prise via transcription (ElevenLabs Scribe) : 0 = fluide et
+    fidèle. Pénalise les silences au milieu d'une phrase et les mots ratés."""
+    mp3 = wav.replace(".wav", ".mp3")
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", wav, mp3], check=True)
+    limite = "1d4c8e2f-pauses"
+    corps = io.BytesIO()
+    for nom, val in (("model_id", "scribe_v1"), ("language_code", "fr")):
+        corps.write(f"--{limite}\r\nContent-Disposition: form-data; name=\"{nom}\"\r\n\r\n{val}\r\n".encode())
+    corps.write(f"--{limite}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.mp3\"\r\n"
+                f"Content-Type: audio/mpeg\r\n\r\n".encode())
+    corps.write(open(mp3, "rb").read())
+    corps.write(f"\r\n--{limite}--\r\n".encode())
+    req = urllib.request.Request("https://api.elevenlabs.io/v1/speech-to-text", data=corps.getvalue(),
+                                 headers={"xi-api-key": os.environ["ELEVENLABS_API_KEY"],
+                                          "Content-Type": f"multipart/form-data; boundary={limite}"})
+    r = json.loads(urllib.request.urlopen(req, timeout=120).read())
+    mots = [w for w in r["words"] if w["type"] == "word"]
+    trou = 0.0
+    for a, b in zip(mots, mots[1:]):
+        permis = 0.40
+        trou += max(0.0, b["start"] - a["end"] - permis)
+    norme = lambda x: re.sub(r"[^a-zà-ÿ' ]", "", x.lower().replace("’", "'")).split()
+    import difflib
+    ecart = 1 - difflib.SequenceMatcher(None, norme(affiche(texte)), norme(r["text"])).ratio()
+    return round(trou + 3 * ecart, 3), r["text"], round(max([b["start"] - a["end"] for a, b in zip(mots, mots[1:])] or [0]), 2)
+
+
+PRISES = 5      # nombre maximal de prises essayées par phrase
+
+
+def voix(texte):
+    """Meilleure prise parmi plusieurs (la plus fluide), silences de bord retirés."""
+    choix_f = os.path.join(SORTIE, "tts", "choix.json")
+    choix = json.load(open(choix_f)) if os.path.exists(choix_f) else {}
+    if texte not in choix:
+        notes = []
+        for prise in range(PRISES):
+            wav = _synthese(texte, prise)
+            note, lu, trou = _fluidite(wav, texte)
+            notes.append((note, prise))
+            print(f"   prise {prise}: note={note} trou_max={trou}s « {lu} »", flush=True)
+            if note < 0.05:
+                break
+        choix[texte] = min(notes)[1]
+        json.dump(choix, open(choix_f, "w"), ensure_ascii=False, indent=1)
+    a, _ = sf.read(_synthese(texte, choix[texte]), dtype="float32")
     fort = np.where(np.abs(a) > 0.01)[0]
     if len(fort):
-        a = a[max(0, fort[0] - 600): fort[-1] + 2400]
+        a = a[max(0, fort[0] - 600): fort[-1] + 2400].copy()
+    n1, n2 = min(len(a), 240), min(len(a), 1200)          # fondus anti-clic
+    a[:n1] *= np.linspace(0, 1, n1)
+    a[len(a) - n2:] *= np.linspace(1, 0, n2)
     return a
 
 
